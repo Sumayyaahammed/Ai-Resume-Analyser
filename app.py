@@ -363,7 +363,6 @@ def render_report(r: Analysis, key: str):
 
 
 st.set_page_config(page_title="AI Resume Analyser", page_icon="📄", layout="wide")
-st.title("📄 AI Resume Analyser")
 
 # Keep the job description alive while its text box is hidden (e.g. on the results page)
 if "jd" in st.session_state:
@@ -392,13 +391,32 @@ def new_analysis():
 
 has_results = ("result" in st.session_state) if mode == "Single resume" else ("ranked" in st.session_state)
 
-top1, top2, _ = st.columns([2, 2, 6])
-if has_results:
-    top1.button("← Back", on_click=clear_results, key="back_top",
-                help="Go back to the upload form (job description is kept)")
-top2.button("➕ New analysis", on_click=new_analysis, key="new_top",
-            help="Clear everything: new job description and new resumes")
+st.markdown(
+    """
+    <style>
+    .app-title { text-align:center; margin:0; padding:0; font-size:2rem; font-weight:700; }
+    .app-subtitle { text-align:center; color:#6b7280; margin:0; font-size:0.95rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
+left, center, right = st.columns([1.3, 5, 1.7], vertical_alignment="center")
+with left:
+    if has_results:
+        st.button("← Back", on_click=clear_results, key="back_top", use_container_width=True,
+                  help="Go back to the upload form (job description is kept)")
+with center:
+    st.markdown('<h1 class="app-title">📄 AI Resume Analyser</h1>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="app-subtitle">Match resumes to a job description and rank candidates</p>',
+        unsafe_allow_html=True,
+    )
+with right:
+    st.button("➕ New analysis", on_click=new_analysis, key="new_top", type="primary",
+              use_container_width=True, help="Clear everything: new job description and new resumes")
+
+st.divider()
 st.radio("Mode", ["Single resume", "Rank multiple resumes"], horizontal=True, key="mode")
 mode = st.session_state["mode"]
 
