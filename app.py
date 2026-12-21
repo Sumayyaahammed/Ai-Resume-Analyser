@@ -3,9 +3,11 @@ import json
 from html import escape
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List
 
 import pymupdf as fitz
+import pandas as pd
 import streamlit as st
 from docx import Document
 from google import genai
@@ -204,42 +206,89 @@ def build_pdf(r: "Analysis") -> bytes:
     return buf.getvalue()
 
 
+def fit_label(score: int) -> str:
+    if score >= 75:
+        return "Strong fit"
+    if score >= 50:
+        return "Moderate fit"
+    return "Weak fit"
+
+
+def rank_results(results: list) -> list:
+    """results: list of (filename, Analysis). Highest score first; ties broken by skills score."""
+    return sorted(results, key=lambda x: (x[1].match_score, x[1].score_breakdown.skills), reverse=True)
+
+
+def ranking_dataframe(ranked: list) -> pd.DataFrame:
+    rows = []
+    for i, (fname, r) in enumerate(ranked, 1):
+        bd = r.score_breakdown
+        rows.append({
+            "Rank": i,
+            "Candidate": r.profile.name or fname,
+            "File": fname,
+            "Score": r.match_score,
+            "Fit": fit_label(r.match_score),
+            "Skills": bd.skills,
+            "Experience": bd.experience,
+            "Education": bd.education,
+            "Keywords": bd.keywords,
+            "Years exp.": r.experience_analysis.total_years,
+            "Top matching skills": ", ".join(r.matching_skills[:5]),
+            "Key gaps": ", ".join(r.skills_to_develop[:5]),
+        })
+    return pd.DataFrame(rows)
+
+
+def build_ranking_pdf(df: pd.DataFrame, summaries: dict) -> bytes:
+    rows, details = "", ""
+    for _, r in df.iterrows():
+        rows += (
+            f"<tr><td>{r['Rank']}</td><td>{escape(str(r['Candidate']))}</td><td><b>{r['Score']}</b></td>"
+            f"<td>{r['Fit']}</td><td>{r['Skills']}</td><td>{r['Years exp.']}</td></tr>"
+        )
+        details += (
+            f"<h3>{r['Rank']}. {escape(str(r['Candidate']))} &mdash; {r['Score']}/100 ({r['Fit']})</h3>"
+            f"<p><b>Matching:</b> {escape(r['Top matching skills'] or 'n/a')}<br/>"
+            f"<b>Gaps:</b> {escape(r['Key gaps'] or 'n/a')}</p>"
+            f"<p>{escape(summaries.get(r['File'], ''))}</p>"
+        )
+    html = f"""
+    <h1>Candidate Ranking Report</h1>
+    <table border="1" cellpadding="4" width="100%">
+    <tr><th>Rank</th><th>Candidate</th><th>Score</th><th>Fit</th><th>Skills</th><th>Exp (yrs)</th></tr>
+    {rows}</table>
+    <h2>Details</h2>{details}
+    """
+    buf = io.BytesIO()
+    writer = fitz.DocumentWriter(buf)
+    story = fitz.Story(html=html, user_css=PDF_CSS)
+    mediabox = fitz.paper_rect("a4")
+    where = mediabox + (40, 40, -40, -40)
+    more = True
+    while more:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+    writer.close()
+    return buf.getvalue()
+
+
+def process_file(uploaded_name: str, text: str, jd: str, api_key: str):
+    """Runs in a worker thread: no Streamlit calls in here."""
+    try:
+        return uploaded_name, analyse(text, jd, api_key), None
+    except Exception as e:  # noqa: BLE001
+        return uploaded_name, None, str(e)
+
+
 # ---------- UI ----------
-st.set_page_config(page_title="AI Resume Analyser", page_icon="📄", layout="wide")
-st.title("📄 AI Resume Analyser")
-
-api_key = os.getenv("GEMINI_API_KEY") or st.sidebar.text_input("Gemini API key", type="password")
-st.sidebar.caption(f"Model: {MODEL}")
-
-col1, col2 = st.columns(2)
-with col1:
-    resume_file = st.file_uploader("Upload resume", type=["pdf", "docx", "txt"])
-with col2:
-    jd = st.text_area("Paste job description", height=220)
-
-if st.button("Analyse", type="primary"):
-    if not api_key:
-        st.error("Add your Gemini API key.")
-    elif not resume_file or not jd.strip():
-        st.error("Upload a resume and paste a job description.")
-    else:
-        try:
-            text = extract_text(resume_file)
-            if len(text.strip()) < 50:
-                st.error("Couldn't read text from this file (it may be a scanned image).")
-                st.stop()
-            with st.spinner("Analysing..."):
-                st.session_state["result"] = analyse(text, jd, api_key)
-        except Exception as e:
-            st.error(f"Something went wrong: {e}")
-
-result: Analysis | None = st.session_state.get("result")
-if result:
-    r = result
-    st.divider()
+def render_report(r: Analysis, key: str):
     c1, c2 = st.columns([1, 3])
     c1.metric("Match score", f"{r.match_score}/100")
     c1.progress(max(0, min(r.match_score, 100)) / 100)
+    c1.caption(fit_label(r.match_score))
     with c2:
         st.subheader("Candidate summary")
         st.write(r.candidate_summary)
@@ -302,17 +351,143 @@ if result:
             for x in items:
                 st.markdown(f"- {x}")
 
-    st.divider()
     d1, d2 = st.columns(2)
     d1.download_button(
-        "⬇️ Download analysis (PDF)",
-        data=build_pdf(r),
-        file_name="resume_analysis.pdf",
-        mime="application/pdf",
+        "⬇️ Download analysis (PDF)", data=build_pdf(r),
+        file_name="resume_analysis.pdf", mime="application/pdf", key=f"pdf_{key}",
     )
     d2.download_button(
         "⬇️ Download analysis (JSON)",
         data=json.dumps(r.model_dump(), indent=2, ensure_ascii=False),
-        file_name="resume_analysis.json",
-        mime="application/json",
+        file_name="resume_analysis.json", mime="application/json", key=f"json_{key}",
     )
+
+
+st.set_page_config(page_title="AI Resume Analyser", page_icon="📄", layout="wide")
+st.title("📄 AI Resume Analyser (Gemini)")
+
+api_key = os.getenv("GEMINI_API_KEY") or st.sidebar.text_input("Gemini API key", type="password")
+st.sidebar.caption(f"Model: {MODEL}")
+
+mode = st.radio("Mode", ["Single resume", "Rank multiple resumes"], horizontal=True)
+MAX_FILES = 20
+
+# ============ SINGLE ============
+if mode == "Single resume":
+    col1, col2 = st.columns(2)
+    with col1:
+        resume_file = st.file_uploader("Upload resume", type=["pdf", "docx", "txt"])
+    with col2:
+        jd = st.text_area("Paste job description", height=220)
+
+    if st.button("Analyse", type="primary"):
+        if not api_key:
+            st.error("Add your Gemini API key.")
+        elif not resume_file or not jd.strip():
+            st.error("Upload a resume and paste a job description.")
+        else:
+            try:
+                text = extract_text(resume_file)
+                if len(text.strip()) < 50:
+                    st.error("Couldn't read text from this file (it may be a scanned image).")
+                    st.stop()
+                with st.spinner("Analysing..."):
+                    st.session_state["result"] = analyse(text, jd, api_key)
+            except Exception as e:
+                st.error(f"Something went wrong: {e}")
+
+    result = st.session_state.get("result")
+    if result:
+        st.divider()
+        render_report(result, key="single")
+
+# ============ MULTIPLE / RANKING ============
+else:
+    col1, col2 = st.columns(2)
+    with col1:
+        files = st.file_uploader(
+            f"Upload resumes (up to {MAX_FILES})", type=["pdf", "docx", "txt"], accept_multiple_files=True
+        )
+    with col2:
+        jd = st.text_area("Paste job description", height=220, key="jd_multi")
+
+    if st.button("Rank candidates", type="primary"):
+        if not api_key:
+            st.error("Add your Gemini API key.")
+        elif not files or not jd.strip():
+            st.error("Upload at least one resume and paste a job description.")
+        elif len(files) > MAX_FILES:
+            st.error(f"Please upload at most {MAX_FILES} resumes at a time.")
+        else:
+            jobs, failed = [], []
+            for f in files:  # read files in the main thread
+                try:
+                    text = extract_text(f)
+                    if len(text.strip()) < 50:
+                        failed.append((f.name, "No readable text (maybe a scanned image)."))
+                    else:
+                        jobs.append((f.name, text))
+                except Exception as e:  # noqa: BLE001
+                    failed.append((f.name, str(e)))
+
+            results = []
+            bar = st.progress(0.0, text="Analysing resumes...")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(process_file, n, t, jd, api_key) for n, t in jobs]
+                for done, fut in enumerate(as_completed(futures), 1):
+                    name, res, err = fut.result()
+                    if err:
+                        failed.append((name, err))
+                    else:
+                        results.append((name, res))
+                    bar.progress(done / max(len(futures), 1), text=f"Analysed {done}/{len(futures)}")
+            bar.empty()
+            st.session_state["ranked"] = rank_results(results)
+            st.session_state["failed"] = failed
+
+    ranked = st.session_state.get("ranked")
+    failed = st.session_state.get("failed", [])
+    if ranked:
+        st.divider()
+        st.subheader(f"🏆 Ranking ({len(ranked)} candidates)")
+        df = ranking_dataframe(ranked)
+        top = df.iloc[0]
+        st.success(f"Top match: **{top['Candidate']}** with a score of **{top['Score']}/100** ({top['Fit']}).")
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%d"),
+            },
+        )
+
+        summaries = {fname: r.candidate_summary for fname, r in ranked}
+        d1, d2, d3 = st.columns(3)
+        d1.download_button(
+            "⬇️ Ranking (CSV)", data=df.to_csv(index=False).encode("utf-8"),
+            file_name="candidate_ranking.csv", mime="text/csv", key="rank_csv",
+        )
+        d2.download_button(
+            "⬇️ Ranking report (PDF)", data=build_ranking_pdf(df, summaries),
+            file_name="candidate_ranking.pdf", mime="application/pdf", key="rank_pdf",
+        )
+        d3.download_button(
+            "⬇️ All analyses (JSON)",
+            data=json.dumps(
+                [{"rank": i, "file": f, **r.model_dump()} for i, (f, r) in enumerate(ranked, 1)],
+                indent=2, ensure_ascii=False,
+            ),
+            file_name="all_analyses.json", mime="application/json", key="rank_json",
+        )
+
+        st.subheader("Detailed reports")
+        for i, (fname, r) in enumerate(ranked, 1):
+            with st.expander(f"#{i} · {r.profile.name or fname} · {r.match_score}/100 · {fit_label(r.match_score)}"):
+                render_report(r, key=f"c{i}")
+
+    if failed:
+        st.warning("Some files could not be analysed:")
+        for name, err in failed:
+            st.write(f"- **{name}**: {err}")
