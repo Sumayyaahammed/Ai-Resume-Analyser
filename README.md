@@ -27,7 +27,8 @@ An AI-powered web app that analyses resumes against a job description. It works 
 - Files that cannot be read (for example scanned PDFs) are listed separately and do not stop the batch
 
 ### General
-- **Back button** after every analysis to start again; the job description is kept so you can test more resumes against the same role
+- **← Back** button after an analysis returns to the upload form and keeps your job description, so you can test more resumes against the same role
+- **➕ New analysis** button at the top clears everything (results, job description and uploaded files) to start fresh
 - Automatic retries and fallback models when the Gemini API is busy
 
 ## Tech Stack

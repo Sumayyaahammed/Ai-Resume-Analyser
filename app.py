@@ -363,37 +363,60 @@ def render_report(r: Analysis, key: str):
 
 
 st.set_page_config(page_title="AI Resume Analyser", page_icon="📄", layout="wide")
-st.title("📄 AI Resume Analyser (Gemini)")
+st.title("📄 AI Resume Analyser")
+
+# Keep the job description alive while its text box is hidden (e.g. on the results page)
+if "jd" in st.session_state:
+    st.session_state["jd"] = st.session_state["jd"]
 
 api_key = os.getenv("GEMINI_API_KEY") or st.sidebar.text_input("Gemini API key", type="password")
 st.sidebar.caption(f"Model: {MODEL}")
 
-mode = st.radio("Mode", ["Single resume", "Rank multiple resumes"], horizontal=True)
+mode = st.session_state.get("mode", "Single resume")
 MAX_FILES = 20
+if "nonce" not in st.session_state:
+    st.session_state["nonce"] = 0
 
 
-def go_back(*keys):
-    for k in keys:
+def clear_results():
+    for k in ("result", "ranked", "failed"):
         st.session_state.pop(k, None)
-    st.rerun()
+
+
+def new_analysis():
+    """Start completely fresh: results, job description and uploaded files."""
+    clear_results()
+    st.session_state["jd"] = ""
+    st.session_state["nonce"] += 1  # new key => empty file uploader
+
+
+has_results = ("result" in st.session_state) if mode == "Single resume" else ("ranked" in st.session_state)
+
+top1, top2, _ = st.columns([2, 2, 6])
+if has_results:
+    top1.button("← Back", on_click=clear_results, key="back_top",
+                help="Go back to the upload form (job description is kept)")
+top2.button("➕ New analysis", on_click=new_analysis, key="new_top",
+            help="Clear everything: new job description and new resumes")
+
+st.radio("Mode", ["Single resume", "Rank multiple resumes"], horizontal=True, key="mode")
+mode = st.session_state["mode"]
 
 
 # ============ SINGLE ============
 if mode == "Single resume":
     result = st.session_state.get("result")
     if result:
-        if st.button("← Back / Analyse another resume", key="back_single"):
-            go_back("result")
         st.divider()
         render_report(result, key="single")
     else:
         col1, col2 = st.columns(2)
         with col1:
-            resume_file = st.file_uploader("Upload resume", type=["pdf", "docx", "txt"])
-        with col2:
-            jd = st.text_area(
-                "Paste job description", height=220, value=st.session_state.get("jd_saved", "")
+            resume_file = st.file_uploader(
+                "Upload resume", type=["pdf", "docx", "txt"], key=f"up_single_{st.session_state['nonce']}"
             )
+        with col2:
+            jd = st.text_area("Paste job description", height=220, key="jd")
 
         if st.button("Analyse", type="primary"):
             if not api_key:
@@ -408,7 +431,6 @@ if mode == "Single resume":
                         st.stop()
                     with st.spinner("Analysing..."):
                         st.session_state["result"] = analyse(text, jd, api_key)
-                    st.session_state["jd_saved"] = jd  # keep JD for the next resume
                     st.rerun()
                 except Exception as e:
                     st.error(f"Something went wrong: {e}")
@@ -417,10 +439,6 @@ if mode == "Single resume":
 else:
     ranked = st.session_state.get("ranked")
     failed = st.session_state.get("failed", [])
-
-    if ranked is not None:
-        if st.button("← Back / Rank another batch", key="back_multi"):
-            go_back("ranked", "failed")
 
     if ranked:
         st.divider()
@@ -471,13 +489,11 @@ else:
         col1, col2 = st.columns(2)
         with col1:
             files = st.file_uploader(
-                f"Upload resumes (up to {MAX_FILES})", type=["pdf", "docx", "txt"], accept_multiple_files=True
+                f"Upload resumes (up to {MAX_FILES})", type=["pdf", "docx", "txt"], accept_multiple_files=True,
+                key=f"up_multi_{st.session_state['nonce']}",
             )
         with col2:
-            jd = st.text_area(
-                "Paste job description", height=220, key="jd_multi_input",
-                value=st.session_state.get("jd_saved", ""),
-            )
+            jd = st.text_area("Paste job description", height=220, key="jd")
 
         if st.button("Rank candidates", type="primary"):
             if not api_key:
@@ -512,5 +528,4 @@ else:
                 bar.empty()
                 st.session_state["ranked"] = rank_results(results)
                 st.session_state["failed"] = failed_now
-                st.session_state["jd_saved"] = jd
                 st.rerun()
