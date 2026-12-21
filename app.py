@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")  # change if you prefer another Gemini model
 # Tried in order if the main model is overloaded (503) or rate limited (429)
-FALLBACK_MODELS = [m for m in os.getenv("GEMINI_FALLBACKS", "gemini-3.5-flash").split(",") if m]
+FALLBACK_MODELS = [m for m in os.getenv("GEMINI_FALLBACKS", "gemini-3.6-flash").split(",") if m]
 MAX_RETRIES = 3
 
 
@@ -116,7 +116,6 @@ def analyse(resume_text: str, jd: str, api_key: str) -> Analysis:
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=Analysis,
-        temperature=0.2,
     )
     contents = PROMPT.format(jd=jd, resume=resume_text)
     last_error = None
@@ -372,81 +371,57 @@ st.sidebar.caption(f"Model: {MODEL}")
 mode = st.radio("Mode", ["Single resume", "Rank multiple resumes"], horizontal=True)
 MAX_FILES = 20
 
+
+def go_back(*keys):
+    for k in keys:
+        st.session_state.pop(k, None)
+    st.rerun()
+
+
 # ============ SINGLE ============
 if mode == "Single resume":
-    col1, col2 = st.columns(2)
-    with col1:
-        resume_file = st.file_uploader("Upload resume", type=["pdf", "docx", "txt"])
-    with col2:
-        jd = st.text_area("Paste job description", height=220)
-
-    if st.button("Analyse", type="primary"):
-        if not api_key:
-            st.error("Add your Gemini API key.")
-        elif not resume_file or not jd.strip():
-            st.error("Upload a resume and paste a job description.")
-        else:
-            try:
-                text = extract_text(resume_file)
-                if len(text.strip()) < 50:
-                    st.error("Couldn't read text from this file (it may be a scanned image).")
-                    st.stop()
-                with st.spinner("Analysing..."):
-                    st.session_state["result"] = analyse(text, jd, api_key)
-            except Exception as e:
-                st.error(f"Something went wrong: {e}")
-
     result = st.session_state.get("result")
     if result:
+        if st.button("← Back / Analyse another resume", key="back_single"):
+            go_back("result")
         st.divider()
         render_report(result, key="single")
+    else:
+        col1, col2 = st.columns(2)
+        with col1:
+            resume_file = st.file_uploader("Upload resume", type=["pdf", "docx", "txt"])
+        with col2:
+            jd = st.text_area(
+                "Paste job description", height=220, value=st.session_state.get("jd_saved", "")
+            )
+
+        if st.button("Analyse", type="primary"):
+            if not api_key:
+                st.error("Add your Gemini API key.")
+            elif not resume_file or not jd.strip():
+                st.error("Upload a resume and paste a job description.")
+            else:
+                try:
+                    text = extract_text(resume_file)
+                    if len(text.strip()) < 50:
+                        st.error("Couldn't read text from this file (it may be a scanned image).")
+                        st.stop()
+                    with st.spinner("Analysing..."):
+                        st.session_state["result"] = analyse(text, jd, api_key)
+                    st.session_state["jd_saved"] = jd  # keep JD for the next resume
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Something went wrong: {e}")
 
 # ============ MULTIPLE / RANKING ============
 else:
-    col1, col2 = st.columns(2)
-    with col1:
-        files = st.file_uploader(
-            f"Upload resumes (up to {MAX_FILES})", type=["pdf", "docx", "txt"], accept_multiple_files=True
-        )
-    with col2:
-        jd = st.text_area("Paste job description", height=220, key="jd_multi")
-
-    if st.button("Rank candidates", type="primary"):
-        if not api_key:
-            st.error("Add your Gemini API key.")
-        elif not files or not jd.strip():
-            st.error("Upload at least one resume and paste a job description.")
-        elif len(files) > MAX_FILES:
-            st.error(f"Please upload at most {MAX_FILES} resumes at a time.")
-        else:
-            jobs, failed = [], []
-            for f in files:  # read files in the main thread
-                try:
-                    text = extract_text(f)
-                    if len(text.strip()) < 50:
-                        failed.append((f.name, "No readable text (maybe a scanned image)."))
-                    else:
-                        jobs.append((f.name, text))
-                except Exception as e:  # noqa: BLE001
-                    failed.append((f.name, str(e)))
-
-            results = []
-            bar = st.progress(0.0, text="Analysing resumes...")
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(process_file, n, t, jd, api_key) for n, t in jobs]
-                for done, fut in enumerate(as_completed(futures), 1):
-                    name, res, err = fut.result()
-                    if err:
-                        failed.append((name, err))
-                    else:
-                        results.append((name, res))
-                    bar.progress(done / max(len(futures), 1), text=f"Analysed {done}/{len(futures)}")
-            bar.empty()
-            st.session_state["ranked"] = rank_results(results)
-            st.session_state["failed"] = failed
-
     ranked = st.session_state.get("ranked")
     failed = st.session_state.get("failed", [])
+
+    if ranked is not None:
+        if st.button("← Back / Rank another batch", key="back_multi"):
+            go_back("ranked", "failed")
+
     if ranked:
         st.divider()
         st.subheader(f"🏆 Ranking ({len(ranked)} candidates)")
@@ -491,3 +466,51 @@ else:
         st.warning("Some files could not be analysed:")
         for name, err in failed:
             st.write(f"- **{name}**: {err}")
+
+    if ranked is None:  # input form
+        col1, col2 = st.columns(2)
+        with col1:
+            files = st.file_uploader(
+                f"Upload resumes (up to {MAX_FILES})", type=["pdf", "docx", "txt"], accept_multiple_files=True
+            )
+        with col2:
+            jd = st.text_area(
+                "Paste job description", height=220, key="jd_multi_input",
+                value=st.session_state.get("jd_saved", ""),
+            )
+
+        if st.button("Rank candidates", type="primary"):
+            if not api_key:
+                st.error("Add your Gemini API key.")
+            elif not files or not jd.strip():
+                st.error("Upload at least one resume and paste a job description.")
+            elif len(files) > MAX_FILES:
+                st.error(f"Please upload at most {MAX_FILES} resumes at a time.")
+            else:
+                jobs, failed_now = [], []
+                for f in files:  # read files in the main thread
+                    try:
+                        text = extract_text(f)
+                        if len(text.strip()) < 50:
+                            failed_now.append((f.name, "No readable text (maybe a scanned image)."))
+                        else:
+                            jobs.append((f.name, text))
+                    except Exception as e:  # noqa: BLE001
+                        failed_now.append((f.name, str(e)))
+
+                results = []
+                bar = st.progress(0.0, text="Analysing resumes...")
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = [pool.submit(process_file, n, t, jd, api_key) for n, t in jobs]
+                    for done, fut in enumerate(as_completed(futures), 1):
+                        name, res, err = fut.result()
+                        if err:
+                            failed_now.append((name, err))
+                        else:
+                            results.append((name, res))
+                        bar.progress(done / max(len(futures), 1), text=f"Analysed {done}/{len(futures)}")
+                bar.empty()
+                st.session_state["ranked"] = rank_results(results)
+                st.session_state["failed"] = failed_now
+                st.session_state["jd_saved"] = jd
+                st.rerun()
